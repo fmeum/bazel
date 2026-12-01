@@ -1,0 +1,11 @@
+{
+    "homepage": "https://github.com/bazelbuild/rules_java",
+    "maintainers": [],
+    "repository": [
+        "github:bazelbuild/rules_java"
+    ],
+    "versions": [
+        "9.9.0"
+    ],
+    "yanked_versions": {}
+}

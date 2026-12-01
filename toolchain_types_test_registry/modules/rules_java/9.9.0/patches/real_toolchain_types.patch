@@ -1,0 +1,234 @@
+diff --git a/java/common/BUILD b/java/common/BUILD
+index 7887b1f..fadd401 100644
+--- a/java/common/BUILD
++++ b/java/common/BUILD
+@@ -37,6 +37,7 @@ bzl_library(
+     srcs = ["java_semantics.bzl"],
+     visibility = ["//visibility:public"],
+     deps = [
++        "//toolchains:toolchain_types_bzl",
+         "@bazel_features//:features",
+         "@rules_cc//cc/common:cc_helper_bzl",
+     ],
+diff --git a/java/common/java_semantics.bzl b/java/common/java_semantics.bzl
+index b7ce218..095928c 100644
+--- a/java/common/java_semantics.bzl
++++ b/java/common/java_semantics.bzl
+@@ -16,14 +16,15 @@
+ load("@bazel_features//private:util.bzl", _bazel_version_ge = "ge")
+ load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
+ load("@rules_cc//cc/common:cc_helper.bzl", "cc_helper")
++load("//toolchains:toolchain_types.bzl", "JAVA_RUNTIME_TOOLCHAIN_TYPE", "JAVA_TOOLCHAIN_TYPE")
+ 
+ # copybara: default visibility
+ 
+ def _find_java_toolchain(ctx):
+-    return ctx.toolchains["@bazel_tools//tools/jdk:toolchain_type"].java
++    return ctx.toolchains[JAVA_TOOLCHAIN_TYPE].java
+ 
+ def _find_java_runtime_toolchain(ctx):
+-    return ctx.toolchains["@bazel_tools//tools/jdk:runtime_toolchain_type"].java_runtime
++    return ctx.toolchains[JAVA_RUNTIME_TOOLCHAIN_TYPE].java_runtime
+ 
+ def _update_args_for_import_deps(*_args):
+     pass
+@@ -86,11 +87,11 @@ def _tokenize_javacopts(opts):
+ 
+ semantics = struct(
+     JAVA_TOOLCHAIN_LABEL = "@bazel_tools//tools/jdk:current_java_toolchain",
+-    JAVA_TOOLCHAIN_TYPE = "@bazel_tools//tools/jdk:toolchain_type",
+-    JAVA_TOOLCHAIN = config_common.toolchain_type("@bazel_tools//tools/jdk:toolchain_type", mandatory = True),
++    JAVA_TOOLCHAIN_TYPE = JAVA_TOOLCHAIN_TYPE,
++    JAVA_TOOLCHAIN = config_common.toolchain_type(JAVA_TOOLCHAIN_TYPE, mandatory = True),
+     find_java_toolchain = _find_java_toolchain,
+-    JAVA_RUNTIME_TOOLCHAIN_TYPE = "@bazel_tools//tools/jdk:runtime_toolchain_type",
+-    JAVA_RUNTIME_TOOLCHAIN = config_common.toolchain_type("@bazel_tools//tools/jdk:runtime_toolchain_type", mandatory = True),
++    JAVA_RUNTIME_TOOLCHAIN_TYPE = JAVA_RUNTIME_TOOLCHAIN_TYPE,
++    JAVA_RUNTIME_TOOLCHAIN = config_common.toolchain_type(JAVA_RUNTIME_TOOLCHAIN_TYPE, mandatory = True),
+     find_java_runtime_toolchain = _find_java_runtime_toolchain,
+     JAVA_PLUGINS_FLAG_ALIAS_LABEL = "@bazel_tools//tools/jdk:java_plugins_flag_alias",
+     EXTRA_SRCS_TYPES = [],
+diff --git a/java/common/rules/impl/proguard_validation.bzl b/java/common/rules/impl/proguard_validation.bzl
+index c31b357..1b8a1dc 100644
+--- a/java/common/rules/impl/proguard_validation.bzl
++++ b/java/common/rules/impl/proguard_validation.bzl
+@@ -42,7 +42,7 @@ def _validate_spec(ctx, spec_file):
+         arguments = [args],
+         inputs = [spec_file],
+         outputs = [validated_proguard_spec],
+-        toolchain = Label(semantics.JAVA_TOOLCHAIN_TYPE),
++        toolchain = semantics.JAVA_TOOLCHAIN_TYPE,
+         use_default_shell_env = True,
+     )
+ 
+diff --git a/toolchains/BUILD b/toolchains/BUILD
+index 0dda388..9caa841 100644
+--- a/toolchains/BUILD
++++ b/toolchains/BUILD
+@@ -452,6 +452,13 @@ java_runtime_version_alias(
+     visibility = ["//visibility:public"],
+ )
+ 
++bzl_library(
++    name = "toolchain_types_bzl",
++    srcs = ["toolchain_types.bzl"],
++    visibility = ["//java:__subpackages__"],
++    deps = ["@bazel_features//:features"],
++)
++
+ bzl_library(
+     name = "toolchain_utils",
+     srcs = ["toolchain_utils.bzl"],
+diff --git a/toolchains/bootclasspath.bzl b/toolchains/bootclasspath.bzl
+index 4002cbf..7f5ba32 100644
+--- a/toolchains/bootclasspath.bzl
++++ b/toolchains/bootclasspath.bzl
+@@ -16,6 +16,7 @@
+ 
+ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+ load("//java/common:java_common.bzl", "java_common")
++load(":toolchain_types.bzl", "JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE")
+ load(":utf8_environment.bzl", "Utf8EnvironmentInfo")
+ 
+ visibility("private")
+@@ -42,7 +43,7 @@ def _language_version_bootstrap_runtime(ctx):
+         ),
+     ]
+ 
+-    bootstrap_runtime = ctx.toolchains["@bazel_tools//tools/jdk:bootstrap_runtime_toolchain_type"]
++    bootstrap_runtime = ctx.toolchains[JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE]
+     if bootstrap_runtime:
+         providers.append(bootstrap_runtime.java_runtime)
+ 
+@@ -59,7 +60,7 @@ language_version_bootstrap_runtime = rule(
+         ),
+     },
+     toolchains = [
+-        config_common.toolchain_type("@bazel_tools//tools/jdk:bootstrap_runtime_toolchain_type", mandatory = False),
++        config_common.toolchain_type(JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE, mandatory = False),
+     ],
+ )
+ 
+@@ -123,8 +124,6 @@ def _run_ijar(*, actions, label, ijar, input, output):
+         mnemonic = "Ijar",
+     )
+ 
+-_JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE = Label("@bazel_tools//tools/jdk:bootstrap_runtime_toolchain_type")
+-
+ # Opt the Java bootstrap actions into path mapping:
+ # https://github.com/bazelbuild/bazel/commit/a239ea84832f18ee8706682145e9595e71b39680
+ _SUPPORTS_PATH_MAPPING = {"supports-path-mapping": "1"}
+@@ -205,15 +204,16 @@ You can do one of the following:
+     * set --java_language_version=N for an available runtime "{runtime_version}_N"
+     * remove the suffix from your runtime's name to use it as the bootclasspath
+ 
+-Rerun with --toolchain_resolution_debug='@bazel_tools//tools/jdk:bootstrap_runtime_toolchain_type' to see more details about toolchain resolution.
++Rerun with --toolchain_resolution_debug='{toolchain_type}' to see more details about toolchain resolution.
+ """.format(
+                 language_version = java_versions_info.java_language_version,
+                 runtime_version = java_versions_info.java_runtime_version,
+                 bootstrap_runtime_version = bootstrap_runtime_version,
+                 tool_prefix = tool_prefix,
++                toolchain_type = JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE,
+             ))
+     else:
+-        any_javabase = ctx.toolchains[_JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE].java_runtime
++        any_javabase = ctx.toolchains[JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE].java_runtime
+     any_javabase_files = any_javabase.files.to_list()
+ 
+     # If possible, add the Java executable to the command line as a File so that it can be path
+@@ -294,7 +294,7 @@ _bootclasspath = rule(
+             cfg = "exec",
+         ),
+     },
+-    toolchains = [_JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE],
++    toolchains = [JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE],
+ )
+ 
+ def bootclasspath(name, **kwargs):
+diff --git a/toolchains/java_toolchain_alias.bzl b/toolchains/java_toolchain_alias.bzl
+index 54973c0..2924e5f 100644
+--- a/toolchains/java_toolchain_alias.bzl
++++ b/toolchains/java_toolchain_alias.bzl
+@@ -15,10 +15,11 @@
+ """Experimental re-implementations of Java toolchain aliases using toolchain resolution."""
+ 
+ load("//java/common:java_common.bzl", "java_common")
++load(":toolchain_types.bzl", "JAVA_RUNTIME_TOOLCHAIN_TYPE", "JAVA_TOOLCHAIN_TYPE")
+ 
+ def _java_runtime_alias(ctx):
+     """An experimental implementation of java_runtime_alias using toolchain resolution."""
+-    toolchain_info = ctx.toolchains["@bazel_tools//tools/jdk:runtime_toolchain_type"]
++    toolchain_info = ctx.toolchains[JAVA_RUNTIME_TOOLCHAIN_TYPE]
+     toolchain = toolchain_info.java_runtime
+     return [
+         toolchain_info,
+@@ -38,7 +39,7 @@ def _java_runtime_alias(ctx):
+ 
+ java_runtime_alias = rule(
+     implementation = _java_runtime_alias,
+-    toolchains = ["@bazel_tools//tools/jdk:runtime_toolchain_type"],
++    toolchains = [JAVA_RUNTIME_TOOLCHAIN_TYPE],
+ )
+ 
+ def _java_host_runtime_alias(ctx):
+@@ -84,7 +85,7 @@ _java_runtime_transition = transition(
+ 
+ java_runtime_version_alias = rule(
+     implementation = _java_runtime_alias,
+-    toolchains = ["@bazel_tools//tools/jdk:runtime_toolchain_type"],
++    toolchains = [JAVA_RUNTIME_TOOLCHAIN_TYPE],
+     attrs = {
+         "runtime_version": attr.string(mandatory = True),
+         "_allowlist_function_transition": attr.label(
+@@ -96,7 +97,7 @@ java_runtime_version_alias = rule(
+ 
+ def _java_toolchain_alias(ctx):
+     """An experimental implementation of java_toolchain_alias using toolchain resolution."""
+-    toolchain_info = ctx.toolchains["@bazel_tools//tools/jdk:toolchain_type"]
++    toolchain_info = ctx.toolchains[JAVA_TOOLCHAIN_TYPE]
+     toolchain = toolchain_info.java
+ 
+     return [
+@@ -106,5 +107,5 @@ def _java_toolchain_alias(ctx):
+ 
+ java_toolchain_alias = rule(
+     implementation = _java_toolchain_alias,
+-    toolchains = ["@bazel_tools//tools/jdk:toolchain_type"],
++    toolchains = [JAVA_TOOLCHAIN_TYPE],
+ )
+diff --git a/toolchains/toolchain_types.bzl b/toolchains/toolchain_types.bzl
+new file mode 100644
+index 0000000..c4d26b9
+--- /dev/null
++++ b/toolchains/toolchain_types.bzl
+@@ -0,0 +1,29 @@
++# Copyright 2026 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""The Java toolchain types that aren't aliases.
++
++Depending on the Bazel version, either the types in //toolchains or those in
++@bazel_tools//tools/jdk are aliases (see //toolchains:BUILD). A toolchain can
++be looked up by the actual type no matter which label the rule requested it
++with, but by an alias only if the rule used that alias.
++"""
++
++load("@bazel_features//:features.bzl", "bazel_features")
++
++visibility(["//java/...", "//toolchains/..."])
++
++# Keep in sync with //toolchains:BUILD.
++JAVA_TOOLCHAIN_TYPE = Label("//toolchains:toolchain_type") if bazel_features.java._toolchain_type_in_rules_java else Label("@bazel_tools//tools/jdk:toolchain_type")
++JAVA_RUNTIME_TOOLCHAIN_TYPE = Label("//toolchains:runtime_toolchain_type") if bazel_features.java._toolchain_type_in_rules_java else Label("@bazel_tools//tools/jdk:runtime_toolchain_type")
++JAVA_BOOTSTRAP_RUNTIME_TOOLCHAIN_TYPE = Label("//toolchains:bootstrap_runtime_toolchain_type") if bazel_features.java._toolchain_type_in_rules_java else Label("@bazel_tools//tools/jdk:bootstrap_runtime_toolchain_type")

@@ -1,0 +1,11 @@
+{
+    "integrity": "sha256-87KHdyi49GDEi9QCTqPAUsztjiqcFzufkHuVEYqj80M=",
+    "strip_prefix": "rules_cc-0.2.29",
+    "url": "https://github.com/bazelbuild/rules_cc/releases/download/0.2.29/rules_cc-0.2.29.tar.gz",
+    "patches": {
+        "module_dot_bazel_version.patch": "sha256-GnyK6IJU8gXDVODjQZBJ7ru8aqIcWpeU1KhEmFSBDok=",
+        "real_toolchain_types.patch": "sha256-0+u8Br5jneXyviDcbnYe366pkDoRFzxDSj+80TU0qtM=",
+        "xlinker_soname.patch": "sha256-K2jwUUPd1d+STSZ6ctTXmq7HIKx5KkDfP3LZfxqsUU0="
+    },
+    "patch_strip": 1
+}
