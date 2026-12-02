@@ -298,15 +298,15 @@ public class BazelLockFileModule extends BlazeModule {
   private static void deleteUnusedHiddenLockfiles(
       Path outputBase, BazelDepGraphValue depGraphValue) {
     Path directory = outputBase.getRelative(LabelConstants.HIDDEN_LOCKFILE_DIRECTORY_LOCATION);
-    if (!directory.isDirectory(Symlinks.NOFOLLOW)) {
-      return;
-    }
     ImmutableSet<String> usedFileNames =
         depGraphValue.getExtensionUsagesTable().rowKeySet().stream()
             .filter(extensionId -> !extensionId.isInnate())
             .map(extensionId -> BazelLockFileValue.hiddenLockfilePath(extensionId).getBaseName())
             .collect(toImmutableSet());
     try {
+      if (!directory.isDirectory(Symlinks.NOFOLLOW)) {
+        return;
+      }
       for (Dirent dirent : directory.readdir(Symlinks.NOFOLLOW)) {
         if (!usedFileNames.contains(dirent.getName())) {
           directory.getChild(dirent.getName()).delete();
