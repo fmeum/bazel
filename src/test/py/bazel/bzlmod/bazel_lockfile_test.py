@@ -14,9 +14,12 @@
 # limitations under the License.
 # pylint: disable=g-long-ternary
 
+import hashlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import tempfile
 
 from absl.testing import absltest
@@ -62,15 +65,18 @@ class BazelLockfileTest(test_base.TestBase):
     os.remove(self.Path('MODULE.bazel.lock'))
     _, stdout, _ = self.RunBazel(['info', 'output_base'])
     output_base = pathlib.Path(stdout[0].strip())
-    self.hidden_lockfile = output_base.joinpath('MODULE.bazel.lock')
-    try:
-      os.remove(self.hidden_lockfile)
-    except FileNotFoundError:
-      pass
+    self.hidden_lockfile_dir = output_base.joinpath('MODULE.bazel.lock.d')
+    shutil.rmtree(self.hidden_lockfile_dir, ignore_errors=True)
 
   def tearDown(self):
     self.main_registry.stop()
     test_base.TestBase.tearDown(self)
+
+  def hiddenLockfile(self, extension_id):
+    """Returns the path of the hidden lockfile of the given extension."""
+    return self.hidden_lockfile_dir.joinpath(
+        hashlib.sha256(extension_id.encode('utf-8')).hexdigest() + '.json'
+    )
 
   def testInvalidLockfile(self):
     self.ScratchFile('BUILD', ['filegroup(name = "hello")'])
@@ -3108,11 +3114,12 @@ class BazelLockfileTest(test_base.TestBase):
 
     # A warm build must read the new cache rather than rewrite the same data.
     # Set a distinguishable timestamp even on file systems with coarse mtimes.
-    os.utime(self.hidden_lockfile, (100, 200))
-    before = self.hidden_lockfile.stat().st_mtime_ns
+    hidden_lockfile = self.hiddenLockfile('@@//:extension.bzl%ext')
+    os.utime(hidden_lockfile, (100, 200))
+    before = hidden_lockfile.stat().st_mtime_ns
     _, _, stderr = self.RunBazel(args)
     self.assertNotIn('evaluating reproducible extension', ''.join(stderr))
-    self.assertEqual(self.hidden_lockfile.stat().st_mtime_ns, before)
+    self.assertEqual(hidden_lockfile.stat().st_mtime_ns, before)
 
     self.RunBazel(['shutdown'])
     _, _, stderr = self.RunBazel(args)
@@ -4549,6 +4556,141 @@ class BazelLockfileTest(test_base.TestBase):
     self._dropFactsFromLockfile(extension_id)
 
     self.RunBazel(['build', '@hello//:all', '--lockfile_mode=error'])
+
+
+  def _setUpTwoExtensionsWithPackages(self):
+    """Sets up //pa:t using @a from ext_a and //p<i>:t using @b from ext_b.
+
+    Returns:
+      The labels of all targets.
+    """
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'ext_a = use_extension("//:extension.bzl", "ext_a")',
+            'use_repo(ext_a, "a")',
+            'ext_b = use_extension("//:extension.bzl", "ext_b")',
+            'use_repo(ext_b, "b")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'extension.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD.bazel")',
+            '  rctx.file("defs.bzl", "VALUE = 1")',
+            '_repo = repository_rule(implementation = _repo_impl)',
+            'def _ext_a_impl(mctx):',
+            '  print("evaluating ext_a")',
+            '  _repo(name = "a")',
+            '  mctx.read(mctx.path(Label("//:input_a.txt")))',
+            '  return mctx.extension_metadata(reproducible = True)',
+            'def _ext_b_impl(mctx):',
+            '  print("evaluating ext_b")',
+            '  _repo(name = "b")',
+            '  return mctx.extension_metadata(reproducible = True)',
+            'ext_a = module_extension(implementation = _ext_a_impl)',
+            'ext_b = module_extension(implementation = _ext_b_impl)',
+        ],
+    )
+    self.ScratchFile('input_a.txt', ['1'])
+    self.ScratchFile(
+        'pa/BUILD.bazel',
+        ['load("@a//:defs.bzl", "VALUE")', 'filegroup(name = "t")'],
+    )
+    targets = ['//pa:t']
+    for i in range(3):
+      self.ScratchFile(
+          'p%d/BUILD.bazel' % i,
+          ['load("@b//:defs.bzl", "VALUE")', 'filegroup(name = "t")'],
+      )
+      targets.append('//p%d:t' % i)
+    return targets
+
+  def _getPackagesLoaded(self, targets):
+    """Analyzes the targets and returns the number of packages loaded."""
+    _, _, stderr = self.RunBazel(['build', '--nobuild'] + targets)
+    stderr = '\n'.join(stderr)
+    match = re.search(r'Analyzed .* \((\d+) packages loaded', stderr)
+    self.assertIsNotNone(match, stderr)
+    return int(match.group(1))
+
+  def testHiddenLockfilePerExtension(self):
+    self._setUpTwoExtensionsWithPackages()
+    self.RunBazel(['build', '--nobuild', '//pa:t', '//p0:t'])
+
+    ext_a_lockfile = self.hiddenLockfile('@@//:extension.bzl%ext_a')
+    ext_b_lockfile = self.hiddenLockfile('@@//:extension.bzl%ext_b')
+    with open(ext_a_lockfile, 'r') as f:
+      lockfile = json.load(f)
+    self.assertEqual(
+        list(lockfile['moduleExtensions'].keys()), ['//:extension.bzl%ext_a']
+    )
+    with open(ext_b_lockfile, 'r') as f:
+      lockfile = json.load(f)
+    self.assertEqual(
+        list(lockfile['moduleExtensions'].keys()), ['//:extension.bzl%ext_b']
+    )
+
+    # Evaluating ext_a again only rewrites its own hidden lockfile.
+    os.utime(ext_b_lockfile, (100, 200))
+    before = ext_b_lockfile.stat().st_mtime_ns
+    self.ScratchFile('input_a.txt', ['2'])
+    _, _, stderr = self.RunBazel(['build', '--nobuild', '//pa:t', '//p0:t'])
+    stderr = ''.join(stderr)
+    self.assertIn('evaluating ext_a', stderr)
+    self.assertNotIn('evaluating ext_b', stderr)
+    self.assertEqual(ext_b_lockfile.stat().st_mtime_ns, before)
+
+    # The hidden lockfile of an extension without usages is deleted.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'ext_b = use_extension("//:extension.bzl", "ext_b")',
+            'use_repo(ext_b, "b")',
+        ],
+    )
+    self.RunBazel(['build', '--nobuild', '//p0:t'])
+    self.assertFalse(ext_a_lockfile.exists())
+    self.assertTrue(ext_b_lockfile.exists())
+
+    # Both results are still cached after a server restart.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'ext_a = use_extension("//:extension.bzl", "ext_a")',
+            'use_repo(ext_a, "a")',
+            'ext_b = use_extension("//:extension.bzl", "ext_b")',
+            'use_repo(ext_b, "b")',
+        ],
+    )
+    self.RunBazel(['build', '--nobuild', '//pa:t', '//p0:t'])
+    self.RunBazel(['shutdown'])
+    _, _, stderr = self.RunBazel(['build', '--nobuild', '//pa:t', '//p0:t'])
+    stderr = ''.join(stderr)
+    self.assertNotIn('evaluating ext_a', stderr)
+    self.assertNotIn('evaluating ext_b', stderr)
+
+  def testNarrowBuildAfterHiddenLockfileUpdateKeepsUnrelatedPackages(self):
+    """Regression test for https://github.com/bazelbuild/bazel/issues/33075."""
+    all_targets = self._setUpTwoExtensionsWithPackages()
+    self.RunBazel(['build', '--nobuild'] + all_targets)
+
+    # Rerunning ext_a rewrites its hidden lockfile, so the next build sees all
+    # nodes that depend on it as dirty. A narrow build discards the dirty nodes
+    # it doesn't verify, so those of the packages using ext_b must stay clean.
+    self.ScratchFile('input_a.txt', ['2'])
+    self.RunBazel(['build', '--nobuild'] + all_targets)
+    self.RunBazel(['build', '--nobuild', '//pa:t'])
+    self.assertEqual(self._getPackagesLoaded(all_targets), 0)
+
+    # Only the nodes of pa are discarded by a narrow build that doesn't
+    # verify them.
+    self.ScratchFile('input_a.txt', ['3'])
+    self.RunBazel(['build', '--nobuild'] + all_targets)
+    self.RunBazel(['build', '--nobuild', '//p0:t'])
+    self.assertEqual(self._getPackagesLoaded(all_targets), 1)
 
 
 if __name__ == '__main__':

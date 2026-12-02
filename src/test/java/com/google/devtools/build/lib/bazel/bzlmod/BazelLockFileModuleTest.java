@@ -17,9 +17,11 @@ package com.google.devtools.build.lib.bazel.bzlmod;
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -114,6 +116,86 @@ public class BazelLockFileModuleTest {
                 oldExtensionInfos, newExtensionInfos, id -> true, /* reproducible= */ false))
         .isEqualTo(
             ImmutableMap.of(extensionId, ImmutableMap.of(evalFactors, nonReproducibleResult)));
+  }
+
+  private static SingleExtensionValue evaluationResult(
+      ModuleExtensionEvalFactors factors,
+      LockFileModuleExtension result,
+      Facts facts,
+      int factsVersion) {
+    return new SingleExtensionValue(
+        ImmutableMap.of(),
+        ImmutableBiMap.of(),
+        Optional.of(new LockFileModuleExtension.WithFactors(factors, result)),
+        /* fixup= */ Optional.empty(),
+        facts,
+        factsVersion);
+  }
+
+  @Test
+  public void createHiddenLockfileOnlyContainsOwnExtension() {
+    var otherExtensionId =
+        ModuleExtensionId.create(
+            Label.parseCanonicalUnchecked("//:ext.bzl"), "other_ext", Optional.empty());
+    var oldHiddenLockfile =
+        BazelLockFileValue.builder()
+            .setModuleExtensions(
+                ImmutableMap.of(
+                    extensionId,
+                    ImmutableMap.of(otherEvalFactors, reproducibleResult),
+                    otherExtensionId,
+                    ImmutableMap.of(evalFactors, reproducibleResult)))
+            .build();
+    var facts = Facts.createUnchecked(Dict.immutableCopyOf(ImmutableMap.of("key", "value")));
+
+    assertThat(
+            BazelLockFileModule.createHiddenLockfile(
+                extensionId,
+                evaluationResult(evalFactors, reproducibleResult, facts, /* factsVersion= */ 2),
+                oldHiddenLockfile))
+        .isEqualTo(
+            BazelLockFileValue.builder()
+                .setModuleExtensions(
+                    ImmutableMap.of(
+                        extensionId,
+                        ImmutableMap.of(
+                            evalFactors, reproducibleResult, otherEvalFactors, reproducibleResult)))
+                .setFacts(ImmutableMap.of(extensionId, facts))
+                .setFactsVersions(ImmutableMap.of(extensionId, 2))
+                .build());
+  }
+
+  @Test
+  public void createHiddenLockfileForNonReproducibleExtensionWithoutFactsIsEmpty() {
+    var oldHiddenLockfile =
+        BazelLockFileValue.builder()
+            .setModuleExtensions(
+                ImmutableMap.of(extensionId, ImmutableMap.of(evalFactors, reproducibleResult)))
+            .setFacts(
+                ImmutableMap.of(
+                    extensionId,
+                    Facts.createUnchecked(Dict.immutableCopyOf(ImmutableMap.of("key", "value")))))
+            .build();
+
+    assertThat(
+            BazelLockFileModule.createHiddenLockfile(
+                extensionId,
+                evaluationResult(
+                    evalFactors, nonReproducibleResult, Facts.EMPTY, /* factsVersion= */ 0),
+                oldHiddenLockfile))
+        .isEqualTo(BazelLockFileValue.EMPTY_LOCKFILE);
+  }
+
+  @Test
+  public void hiddenLockfilePathsDifferPerExtension() {
+    var otherExtensionId =
+        ModuleExtensionId.create(
+            Label.parseCanonicalUnchecked("//:ext.bzl"), "other_ext", Optional.empty());
+
+    assertThat(BazelLockFileValue.hiddenLockfilePath(extensionId).getParentDirectory())
+        .isEqualTo(LabelConstants.HIDDEN_LOCKFILE_DIRECTORY_LOCATION);
+    assertThat(BazelLockFileValue.hiddenLockfilePath(extensionId))
+        .isNotEqualTo(BazelLockFileValue.hiddenLockfilePath(otherExtensionId));
   }
 
   @Test

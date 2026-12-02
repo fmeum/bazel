@@ -337,7 +337,9 @@ public class ExternalFilesHelper {
       if (rootedPath.asPath().startsWith(externalRepoDir)) {
         return FileType.EXTERNAL_REPO;
       }
-      if (rootedPath.asPath().equals(outputBase.getRelative(LabelConstants.MODULE_LOCKFILE_NAME))) {
+      if (rootedPath
+          .asPath()
+          .startsWith(outputBase.getRelative(LabelConstants.HIDDEN_LOCKFILE_DIRECTORY_LOCATION))) {
         // The hidden lockfile must reflect writes even when output-file checking is disabled.
         return FileType.EXTERNAL_OTHER;
       }

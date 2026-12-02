@@ -15,11 +15,19 @@
 
 package com.google.devtools.build.lib.bazel.bzlmod;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
+import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.SerializationConstant;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.AbstractSkyKey;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
@@ -34,10 +42,11 @@ import java.util.Optional;
  *
  * <ul>
  *   <li>the (regular) lockfile stored as MODULE.bazel.lock under the workspace directory;
- *   <li>the hidden lockfile stored as MODULE.bazel.lock under the output base.
+ *   <li>the hidden lockfile stored under the output base, which is split into one file per module
+ *       extension.
  * </ul>
  *
- * See the javadoc of the two {@link SkyKey}s for more information.
+ * See the javadoc of {@link #KEY} and {@link HiddenKey} for more information.
  */
 @AutoValue
 @GenerateTypeAdapter
@@ -77,34 +86,73 @@ public abstract class BazelLockFileValue implements SkyValue {
       };
 
   /**
-   * The hidden lockfile, stored as MODULE.bazel.lock under the output base. This file is not
-   * visible to the user and is only removed on a {@code bazel clean --expunge}, similar to the
-   * persistent action cache. Thus, it
+   * Returns the key of the hidden lockfile of the given module extension.
+   *
+   * <p>Only the entries for this extension are ever read from or written to the file.
+   */
+  public static HiddenKey hiddenKey(ModuleExtensionId extensionId) {
+    return HiddenKey.create(extensionId);
+  }
+
+  /**
+   * Returns the path of the hidden lockfile of the given module extension relative to the output
+   * base.
+   */
+  public static PathFragment hiddenLockfilePath(ModuleExtensionId extensionId) {
+    return LabelConstants.HIDDEN_LOCKFILE_DIRECTORY_LOCATION.getRelative(
+        Hashing.sha256().hashString(extensionId.toString(), UTF_8) + ".json");
+  }
+
+  /**
+   * The hidden lockfile of a single module extension, stored under the output base at {@link
+   * #hiddenLockfilePath}. These files are not visible to the user and are only removed on a {@code
+   * bazel clean --expunge}, similar to the persistent action cache. Thus, they
    *
    * <ul>
-   *   <li>should only contain information known to be correct indefinitely and never needs to be
+   *   <li>should only contain information known to be correct indefinitely and never need to be
    *       invalidated for a correct build;
-   *   <li>is not subject to the same space and mergeability constraints as the regular lockfile and
-   *       can thus contain more extensive information;
-   *   <li>may differ between users and checkouts of the same project as long as it doesn't affect
+   *   <li>are not subject to the same space and mergeability constraints as the regular lockfile
+   *       and can thus contain more extensive information;
+   *   <li>may differ between users and checkouts of the same project as long as they don't affect
    *       the outcome of the build, with one exception: the build may fail with an error due to
    *       additional information in the hidden lockfile, e.g. if a module in a registry is changed
    *       retroactively and thus causes a mismatch with the hash in the persistent lockfile.
    * </ul>
+   *
+   * <p>Each extension has its own file since Bazel rewrites the entry of an extension whenever it
+   * evaluates the extension again. With a single file, that would make every other extension and
+   * everything loaded from the repos they define look changed on the next build. A build that only
+   * requests some of these nodes can't verify that the others are unaffected, so it discards them
+   * and the next build that needs them loads and analyzes them again.
    */
-  @SerializationConstant
-  public static final SkyKey HIDDEN_KEY =
-      new SkyKey() {
-        @Override
-        public SkyFunctionName functionName() {
-          return SkyFunctions.BAZEL_LOCK_FILE;
-        }
+  @AutoCodec
+  public static final class HiddenKey extends AbstractSkyKey<ModuleExtensionId> {
+    private static final SkyKeyInterner<HiddenKey> interner = SkyKey.newInterner();
 
-        @Override
-        public String toString() {
-          return "BazelLockFileValue.HIDDEN_KEY";
-        }
-      };
+    private HiddenKey(ModuleExtensionId arg) {
+      super(arg);
+    }
+
+    private static HiddenKey create(ModuleExtensionId arg) {
+      return interner.intern(new HiddenKey(arg));
+    }
+
+    @VisibleForSerialization
+    @AutoCodec.Interner
+    static HiddenKey intern(HiddenKey key) {
+      return interner.intern(key);
+    }
+
+    @Override
+    public SkyFunctionName functionName() {
+      return SkyFunctions.BAZEL_LOCK_FILE;
+    }
+
+    @Override
+    public SkyKeyInterner<HiddenKey> getSkyKeyInterner() {
+      return interner;
+    }
+  }
 
   static Builder builder() {
     return new AutoValue_BazelLockFileValue.Builder()

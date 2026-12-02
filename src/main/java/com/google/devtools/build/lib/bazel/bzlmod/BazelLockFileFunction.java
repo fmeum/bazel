@@ -84,11 +84,14 @@ public class BazelLockFileFunction implements SkyFunction {
       return BazelLockFileValue.EMPTY_LOCKFILE;
     }
 
-    boolean forHiddenLockfile = skyKey == BazelLockFileValue.HIDDEN_KEY;
+    boolean forHiddenLockfile = skyKey instanceof BazelLockFileValue.HiddenKey;
     RootedPath lockfilePath =
-        RootedPath.toRootedPath(
-            Root.fromPath(forHiddenLockfile ? outputBase : rootDirectory),
-            LabelConstants.MODULE_LOCKFILE_NAME);
+        skyKey instanceof BazelLockFileValue.HiddenKey hiddenKey
+            ? RootedPath.toRootedPath(
+                Root.fromPath(outputBase),
+                BazelLockFileValue.hiddenLockfilePath(hiddenKey.argument()))
+            : RootedPath.toRootedPath(
+                Root.fromPath(rootDirectory), LabelConstants.MODULE_LOCKFILE_NAME);
 
     // Add dependency on the lockfile to recognize changes to it
     if (env.getValue(FileValue.key(lockfilePath)) == null) {

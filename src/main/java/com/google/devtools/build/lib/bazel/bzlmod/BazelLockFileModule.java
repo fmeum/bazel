@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.bazel.bzlmod;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -23,16 +24,20 @@ import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
+import com.google.devtools.build.lib.bazel.bzlmod.BazelLockFileFunction.BazelLockfileFunctionException;
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions;
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.LockfileMode;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.gson.JsonIOException;
+import com.google.gson.JsonParseException;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
@@ -79,14 +84,11 @@ public class BazelLockFileModule extends BlazeModule {
     BazelModuleResolutionValue moduleResolutionValue;
     BazelDepGraphValue depGraphValue;
     BazelLockFileValue oldLockfile;
-    BazelLockFileValue oldHiddenLockfile;
     try {
       moduleResolutionValue =
           (BazelModuleResolutionValue) evaluator.getExistingValue(BazelModuleResolutionValue.KEY);
       depGraphValue = (BazelDepGraphValue) evaluator.getExistingValue(BazelDepGraphValue.KEY);
       oldLockfile = (BazelLockFileValue) evaluator.getExistingValue(BazelLockFileValue.KEY);
-      oldHiddenLockfile =
-          (BazelLockFileValue) evaluator.getExistingValue(BazelLockFileValue.HIDDEN_KEY);
     } catch (InterruptedException e) {
       // Not thrown in Bazel.
       throw new IllegalStateException(e);
@@ -96,9 +98,6 @@ public class BazelLockFileModule extends BlazeModule {
       // build, an error must have occurred that prevented the evaluation of these values and that
       // has already been reported at this point.
       return;
-    }
-    if (oldHiddenLockfile == null) {
-      oldHiddenLockfile = BazelLockFileValue.EMPTY_LOCKFILE;
     }
 
     // All nodes corresponding to module extensions that have been evaluated in the current build
@@ -115,14 +114,7 @@ public class BazelLockFileModule extends BlazeModule {
     combinedFacts.putAll(oldLockfile.getFacts());
     var combinedFactsVersions = new HashMap<ModuleExtensionId, Integer>(numExtensions);
     combinedFactsVersions.putAll(oldLockfile.getFactsVersions());
-    // The hidden lockfile's facts serve as the record of the facts produced by the most recent
-    // actual evaluation of each extension, which SingleExtensionEvalFunction compares against the
-    // workspace lockfile's facts to detect manual edits. They must thus only be combined with
-    // results of the current build, never with the workspace lockfile's (possibly edited) facts.
-    var combinedHiddenFacts = new HashMap<ModuleExtensionId, Facts>(numExtensions);
-    combinedHiddenFacts.putAll(oldHiddenLockfile.getFacts());
-    var combinedHiddenFactsVersions = new HashMap<ModuleExtensionId, Integer>(numExtensions);
-    combinedHiddenFactsVersions.putAll(oldHiddenLockfile.getFactsVersions());
+    var newExtensionValues = new HashMap<ModuleExtensionId, SingleExtensionValue>(numExtensions);
     var doneValues = evaluator.getDoneValues();
     for (var extensionId : depGraphValue.getExtensionUsagesTable().rowKeySet()) {
       if (extensionId.isInnate()) {
@@ -134,15 +126,20 @@ public class BazelLockFileModule extends BlazeModule {
         newExtensionInfos.put(extensionId, value.lockFileInfo().get());
         combinedFacts.put(extensionId, value.facts());
         combinedFactsVersions.put(extensionId, value.factsVersion());
-        combinedHiddenFacts.put(extensionId, value.facts());
-        combinedHiddenFactsVersions.put(extensionId, value.factsVersion());
+        newExtensionValues.put(extensionId, value);
       }
     }
     var relevantFacts = filterRelevantFacts(combinedFacts, depGraphValue);
     var relevantFactsVersions = filterRelevantFactsVersions(combinedFactsVersions, relevantFacts);
-    var relevantHiddenFacts = filterRelevantFacts(combinedHiddenFacts, depGraphValue);
-    var relevantHiddenFactsVersions =
-        filterRelevantFactsVersions(combinedHiddenFactsVersions, relevantHiddenFacts);
+    // Evaluating an extension reads its hidden lockfile, so its current contents are known.
+    var oldHiddenLockfiles = new HashMap<ModuleExtensionId, BazelLockFileValue>();
+    for (var extensionId : newExtensionValues.keySet()) {
+      var oldHiddenLockfile =
+          (BazelLockFileValue) doneValues.get(BazelLockFileValue.hiddenKey(extensionId));
+      if (oldHiddenLockfile != null) {
+        oldHiddenLockfiles.put(extensionId, oldHiddenLockfile);
+      }
+    }
 
     Thread updateLockfile =
         Thread.startVirtualThread(
@@ -191,38 +188,133 @@ public class BazelLockFileModule extends BlazeModule {
               }
             });
 
-    final BazelLockFileValue oldHiddenLockfileFinal = oldHiddenLockfile;
-    Thread updateHiddenLockfile =
+    Thread updateHiddenLockfiles =
         Thread.startVirtualThread(
-            () -> {
-              // Results of reproducible extensions do not need to be stored for reproducibility,
-              // but avoiding reevaluations on server startups helps cold build performance.
-              var reproducibleExtensionInfos =
-                  combineModuleExtensions(
-                      oldHiddenLockfileFinal.getModuleExtensions(),
-                      newExtensionInfos,
-                      /* hasUsages= */ depGraphValue.getExtensionUsagesTable()::containsRow,
-                      /* reproducible= */ true);
-              BazelLockFileValue newHiddenLockfile =
-                  BazelLockFileValue.builder()
-                      .setSelectedYankedVersions(ImmutableMap.of())
-                      .setModuleExtensions(reproducibleExtensionInfos)
-                      .setFacts(relevantHiddenFacts)
-                      .setFactsVersions(relevantHiddenFactsVersions)
-                      .build();
-
-              if (!newHiddenLockfile.equals(oldHiddenLockfileFinal)) {
-                updateLockfile(outputBase, newHiddenLockfile);
-              }
-            });
+            () ->
+                updateHiddenLockfiles(
+                    outputBase, depGraphValue, newExtensionValues, oldHiddenLockfiles));
 
     try {
       updateLockfile.join();
-      updateHiddenLockfile.join();
+      updateHiddenLockfiles.join();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       logger.atSevere().withCause(e).log(
           "Interrupted while updating MODULE.bazel.lock file: %s", e.getMessage());
+    }
+  }
+
+  /**
+   * Updates the hidden lockfiles of the extensions that have been evaluated and deletes those of
+   * extensions that are no longer used.
+   *
+   * <p>A file is only written if its contents change, since every write invalidates the evaluation
+   * of its extension on the next build.
+   */
+  private static void updateHiddenLockfiles(
+      Path outputBase,
+      BazelDepGraphValue depGraphValue,
+      Map<ModuleExtensionId, SingleExtensionValue> newExtensionValues,
+      Map<ModuleExtensionId, BazelLockFileValue> oldHiddenLockfiles) {
+    for (var entry : newExtensionValues.entrySet()) {
+      ModuleExtensionId extensionId = entry.getKey();
+      RootedPath path =
+          RootedPath.toRootedPath(
+              Root.fromPath(outputBase), BazelLockFileValue.hiddenLockfilePath(extensionId));
+      BazelLockFileValue oldHiddenLockfile = oldHiddenLockfiles.get(extensionId);
+      if (oldHiddenLockfile == null) {
+        oldHiddenLockfile = readHiddenLockfile(path);
+      }
+      BazelLockFileValue newHiddenLockfile =
+          createHiddenLockfile(extensionId, entry.getValue(), oldHiddenLockfile);
+      if (newHiddenLockfile.equals(oldHiddenLockfile)) {
+        continue;
+      }
+      if (newHiddenLockfile.equals(BazelLockFileValue.EMPTY_LOCKFILE)) {
+        // A missing file is read as an empty lockfile.
+        try {
+          path.asPath().delete();
+        } catch (IOException e) {
+          logger.atSevere().withCause(e).log(
+              "Error while deleting hidden lockfile %s: %s", path, e.getMessage());
+        }
+      } else {
+        writeLockfile(path.asPath(), newHiddenLockfile);
+      }
+    }
+    deleteUnusedHiddenLockfiles(outputBase, depGraphValue);
+  }
+
+  /**
+   * Returns the contents of the hidden lockfile of an extension that has been evaluated, which
+   * only differ from the old contents by the result of that evaluation.
+   */
+  @VisibleForTesting
+  static BazelLockFileValue createHiddenLockfile(
+      ModuleExtensionId extensionId,
+      SingleExtensionValue value,
+      BazelLockFileValue oldHiddenLockfile) {
+    // Results of reproducible extensions do not need to be stored for reproducibility, but
+    // avoiding reevaluations on server startups helps cold build performance.
+    var moduleExtensions =
+        combineModuleExtensions(
+            Maps.filterKeys(oldHiddenLockfile.getModuleExtensions(), extensionId::equals),
+            ImmutableMap.of(extensionId, value.lockFileInfo().get()),
+            /* hasUsages= */ extensionId::equals,
+            /* reproducible= */ true);
+    // The hidden lockfile's facts serve as the record of the facts produced by the most recent
+    // actual evaluation of the extension, which SingleExtensionEvalFunction compares against the
+    // workspace lockfile's facts to detect manual edits. They must thus only be taken from the
+    // current build, never from the workspace lockfile's (possibly edited) facts.
+    ImmutableMap<ModuleExtensionId, Facts> facts =
+        value.facts().equals(Facts.EMPTY)
+            ? ImmutableMap.of()
+            : ImmutableMap.of(extensionId, value.facts());
+    ImmutableMap<ModuleExtensionId, Integer> factsVersions =
+        facts.isEmpty() || value.factsVersion() == 0
+            ? ImmutableMap.of()
+            : ImmutableMap.of(extensionId, value.factsVersion());
+    return BazelLockFileValue.builder()
+        .setModuleExtensions(moduleExtensions)
+        .setFacts(facts)
+        .setFactsVersions(factsVersions)
+        .build();
+  }
+
+  private static BazelLockFileValue readHiddenLockfile(RootedPath path) {
+    try {
+      return BazelLockFileFunction.getLockfileValue(path, LockfileMode.UPDATE);
+    } catch (IOException
+        | BazelLockfileFunctionException
+        | JsonParseException
+        | NullPointerException
+        | IllegalArgumentException e) {
+      // Treated like a missing file, just as by BazelLockFileFunction.
+      return BazelLockFileValue.EMPTY_LOCKFILE;
+    }
+  }
+
+  /** Deletes the hidden lockfiles of extensions that are no longer used. */
+  private static void deleteUnusedHiddenLockfiles(
+      Path outputBase, BazelDepGraphValue depGraphValue) {
+    Path directory = outputBase.getRelative(LabelConstants.HIDDEN_LOCKFILE_DIRECTORY_LOCATION);
+    if (!directory.isDirectory(Symlinks.NOFOLLOW)) {
+      return;
+    }
+    ImmutableSet<String> usedFileNames =
+        depGraphValue.getExtensionUsagesTable().rowKeySet().stream()
+            .filter(extensionId -> !extensionId.isInnate())
+            .map(extensionId -> BazelLockFileValue.hiddenLockfilePath(extensionId).getBaseName())
+            .collect(toImmutableSet());
+    try {
+      for (Dirent dirent : directory.readdir(Symlinks.NOFOLLOW)) {
+        if (!usedFileNames.contains(dirent.getName())) {
+          directory.getChild(dirent.getName()).delete();
+        }
+      }
+    } catch (IOException e) {
+      logger.atSevere().withCause(e).log(
+          "Error while deleting unused hidden lockfiles in %s: %s", directory, e.getMessage());
     }
   }
 
@@ -337,9 +429,18 @@ public class BazelLockFileModule extends BlazeModule {
    */
   @VisibleForTesting
   static void updateLockfile(Path lockfileRoot, BazelLockFileValue updatedLockfile) {
-    RootedPath lockfilePath =
-        RootedPath.toRootedPath(Root.fromPath(lockfileRoot), LabelConstants.MODULE_LOCKFILE_NAME);
-    try (var outputStream = lockfilePath.asPath().getOutputStream();
+    writeLockfile(lockfileRoot.getRelative(LabelConstants.MODULE_LOCKFILE_NAME), updatedLockfile);
+  }
+
+  private static void writeLockfile(Path lockfilePath, BazelLockFileValue updatedLockfile) {
+    try {
+      lockfilePath.getParentDirectory().createDirectoryAndParents();
+    } catch (IOException e) {
+      logger.atSevere().withCause(e).log(
+          "Error while creating the directory of %s: %s", lockfilePath, e.getMessage());
+      return;
+    }
+    try (var outputStream = lockfilePath.getOutputStream();
         var outputStreamWriter = new OutputStreamWriter(outputStream, UTF_8);
         var writer = new BufferedWriter(outputStreamWriter)) {
       try {
@@ -354,7 +455,7 @@ public class BazelLockFileModule extends BlazeModule {
       writer.append('\n');
     } catch (IOException e) {
       logger.atSevere().withCause(e).log(
-          "Error while updating MODULE.bazel.lock file: %s", e.getMessage());
+          "Error while updating %s: %s", lockfilePath, e.getMessage());
     }
   }
 }

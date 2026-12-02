@@ -27,6 +27,13 @@ public class LabelConstants {
   public static final PathFragment MODULE_EXTENSION_WORKING_DIRECTORY_LOCATION =
       PathFragment.create("modextwd");
 
+  /**
+   * The subdirectory under the output base which contains the hidden lockfile, split into one file
+   * per module extension.
+   */
+  public static final PathFragment HIDDEN_LOCKFILE_DIRECTORY_LOCATION =
+      PathFragment.create("MODULE.bazel.lock.d");
+
   /** The reserved package name used for legacy external-repository labels and path handling. */
   public static final PathFragment EXTERNAL_PACKAGE_NAME = PathFragment.create("external");
 
