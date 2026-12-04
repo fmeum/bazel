@@ -14,7 +14,6 @@
 package com.google.devtools.build.lib.skyframe.serialization.analysis;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.devtools.build.lib.skybridge.ScOnly;
 import com.google.devtools.common.options.Converters.DurationConverter;
 import com.google.devtools.common.options.Converters.NonNegativeIntegerConverter;
 import com.google.devtools.common.options.Converters.RangeConverter;
@@ -26,20 +25,8 @@ import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import java.time.Duration;
 
-/**
- * Options for caching analysis results remotely (Service Component).
- *
- * <p>If a flag is needed in both the LC and the SC, a judgement call is needed.
- *
- * <p>A flag should be in the LC if it fundamentally dictates the LC's behavior even before {@link
- * RemoteAnalysisCachingServicesSupplier#configure} is called, and supplying it to the SC e.g. via
- * #configure() seems like a reasonably stable interface that we can commit to. An example is
- * --experimental_remote_analysis_cache_mode.
- *
- * <p>A flag should be in the SC otherwise, as it offers simpler backwards compatibility.
- */
+/** Options for configuring remote analysis caching services. */
 @OptionsClass
-@ScOnly
 public abstract class RemoteAnalysisCachingServicesOptions extends OptionsBase {
 
   @VisibleForTesting public static final int MAX_CPU_CONCURRENCY = 1024;
@@ -93,7 +80,11 @@ public abstract class RemoteAnalysisCachingServicesOptions extends OptionsBase {
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       defaultValue = "4",
       converter = PositiveIntegerConverter.class,
-      help = "Target concurrency for remote analysis caching RPCs.")
+      help =
+          "Target concurrency for remote analysis caching read RPCs. Partial batches dispatch"
+              + " eagerly below this target; once reached, requests buffer until a full batch"
+              + " (--experimental_remote_analysis_cache_reader_max_batch_size) is ready and then"
+              + " dispatch immediately, so in-flight batches are not capped at this value.")
   public abstract int getConcurrency();
 
   @Option(

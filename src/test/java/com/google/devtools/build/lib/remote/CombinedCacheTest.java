@@ -83,7 +83,6 @@ import com.google.devtools.build.lib.remote.util.FakeSpawnExecutionContext;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
 import com.google.devtools.build.lib.remote.util.RxNoGlobalErrorsRule;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
-import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -140,11 +139,7 @@ public class CombinedCacheTest {
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private final MerkleTreeComputer merkleTreeComputer =
       new MerkleTreeComputer(
-          digestUtil,
-          /* remoteExecutionCache= */ null,
-          "buildRequestId",
-          "commandId",
-          TestConstants.WORKSPACE_NAME);
+          digestUtil, /* remoteExecutionCache= */ null, "buildRequestId", "commandId");
   private FakeActionInputFileCache fakeFileCache;
 
   private ListeningScheduledExecutorService retryService;
@@ -283,6 +278,24 @@ public class CombinedCacheTest {
         .isEqualTo(
             PathFragment.create(
                 "/home/alice/cas/a378b939ad2e1d470a9a28b34b0e256b189e85cb236766edc1d46ec3b6ca82e5-14"));
+  }
+
+  @Test
+  public void testDownloadFileWithSymlinkTemplate_invalidDigestHash_rejected() throws Exception {
+    Path file = fs.getPath("/execroot/symlink-to-file");
+    InMemoryCombinedCache combinedCache =
+        newCombinedCache(
+            new ConcurrentHashMap<>(), digestUtil, "/home/alice/cas/{hash}-{size_bytes}");
+    Digest maliciousDigest =
+        Digest.newBuilder().setHash("../../../outside").setSizeBytes(1).build();
+
+    IOException e =
+        assertThrows(
+            IOException.class,
+            () -> combinedCache.downloadFile(remoteActionExecutionContext, file, maliciousDigest));
+
+    assertThat(e).hasMessageThat().contains("Invalid digest hash");
+    assertThat(file.isSymbolicLink()).isFalse();
   }
 
   @Test

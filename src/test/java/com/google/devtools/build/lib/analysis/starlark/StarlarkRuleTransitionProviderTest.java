@@ -17,6 +17,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.bazel.bzlmod.BzlmodTestUtil.createModuleKey;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.eventbus.Subscribe;
@@ -26,12 +27,14 @@ import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.PlatformOptions;
 import com.google.devtools.build.lib.analysis.RequiredConfigFragmentsProvider;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTransition;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions;
 import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.analysis.util.DummyTestFragment;
 import com.google.devtools.build.lib.analysis.util.DummyTestFragment.DummyTestOptions;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.packages.FunctionSplitTransitionAllowlist;
 import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.RuleTransitionData;
 import com.google.devtools.build.lib.rules.cpp.CppOptions;
@@ -1042,7 +1045,8 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
   }
 
   @Test
-  public void testAliasedBuildSetting_readsActualValue() throws Exception {
+  public void testAliasedBuildSetting_readsActualValue(
+      @TestParameter boolean readAliasedTransitionInputs) throws Exception {
     scratch.file(
         "test/transitions.bzl",
         """
@@ -1057,18 +1061,27 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
         """);
     writeRulesBuildSettingsAndBUILDforAliasedBuildSettingTransitionTests();
 
-    useConfiguration("--//test:cute-animal-fact=rats_are_ticklish");
+    if (readAliasedTransitionInputs) {
+      useConfiguration(
+          "--incompatible_read_aliased_transition_inputs",
+          "--//test:cute-animal-fact=rats_are_ticklish");
+    } else {
+      // Also verifies that --incompatible_read_aliased_transition_inputs defaults to false.
+      useConfiguration("--//test:cute-animal-fact=rats_are_ticklish");
+    }
 
     ImmutableMap<Label, Object> starlarkOptions =
         getConfiguration(getConfiguredTarget("//test")).getOptions().getStarlarkOptions();
+    String expectedPrefix = readAliasedTransitionInputs ? "rats_are_ticklish" : CUTE_ANIMAL_DEFAULT;
     assertThat(starlarkOptions)
         .containsExactly(
             Label.parseCanonicalUnchecked("//test:cute-animal-fact"),
-            "rats_are_ticklish_and_puffins_mate_for_life");
+            expectedPrefix + "_and_puffins_mate_for_life");
   }
 
   @Test
-  public void testAliasedBuildSetting_inputOnly() throws Exception {
+  public void testAliasedBuildSetting_inputOnly(@TestParameter boolean readAliasedTransitionInputs)
+      throws Exception {
     scratch.file(
         "test/transitions.bzl",
         """
@@ -1083,13 +1096,24 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
         """);
     writeRulesBuildSettingsAndBUILDforAliasedBuildSettingTransitionTests();
 
-    useConfiguration("--//test:cute-animal-fact=rats_are_ticklish");
+    if (readAliasedTransitionInputs) {
+      useConfiguration(
+          "--incompatible_read_aliased_transition_inputs",
+          "--//test:cute-animal-fact=rats_are_ticklish");
+    } else {
+      // Also verifies that --incompatible_read_aliased_transition_inputs defaults to false.
+      useConfiguration("--//test:cute-animal-fact=rats_are_ticklish");
+    }
 
     ImmutableMap<Label, Object> starlarkOptions =
         getConfiguration(getConfiguredTarget("//test")).getOptions().getStarlarkOptions();
-    assertThat(starlarkOptions)
-        .containsExactly(
-            Label.parseCanonicalUnchecked("//test:cute-animal-fact"), "rats_are_ticklish");
+    if (readAliasedTransitionInputs) {
+      assertThat(starlarkOptions)
+          .containsExactly(
+              Label.parseCanonicalUnchecked("//test:cute-animal-fact"), "rats_are_ticklish");
+    } else {
+      assertThat(starlarkOptions).isEmpty();
+    }
   }
 
   private void writeRulesBuildSettingsAndBUILDforAliasedBuildSettingTransitionTests()
@@ -1455,7 +1479,7 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
 
     reporter.removeHandler(failFastHandler);
     getConfiguredTarget("//test");
-    assertContainsEvent("Non-allowlisted use of Starlark transition");
+    assertContainsEvent(FunctionSplitTransitionAllowlist.ERROR_MESSAGE);
   }
 
   @Test
@@ -1992,6 +2016,77 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
     assertContainsEvent(
         "'None' value not allowed for List-type option 'copt'. Please use '[]' instead if trying"
             + " to set option to empty value.");
+  }
+
+  @Test
+  public void successfulTypeConversionOfNativeImmutableListOption() throws Exception {
+    scratch.file(
+        "test/transitions.bzl",
+        """
+        def _impl(settings, attr):
+            return {"//command_line_option:allowed_cpu_values": ["k8", "arm", "k8"]}
+
+        my_transition = transition(
+            implementation = _impl,
+            inputs = [],
+            outputs = ["//command_line_option:allowed_cpu_values"],
+        )
+        """);
+    scratch.file(
+        "test/rules.bzl",
+        """
+        load("//test:transitions.bzl", "my_transition")
+
+        my_rule = rule(implementation = lambda ctx: [], cfg = my_transition)
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load("//test:rules.bzl", "my_rule")
+
+        my_rule(name = "test")
+        """);
+
+    ConfiguredTarget ct = getConfiguredTarget("//test");
+    assertNoEvents();
+    assertThat(getConfiguration(ct).getOptions().get(CoreOptions.class).getAllowedCpuValues())
+        .isEqualTo(ImmutableList.of("arm", "k8"));
+  }
+
+  @Test
+  public void failedTypeConversionOfNativeImmutableListOptionNone() throws Exception {
+    scratch.file(
+        "test/transitions.bzl",
+        """
+        def _impl(settings, attr):
+            return {"//command_line_option:allowed_cpu_values": None}
+
+        my_transition = transition(
+            implementation = _impl,
+            inputs = [],
+            outputs = ["//command_line_option:allowed_cpu_values"],
+        )
+        """);
+    scratch.file(
+        "test/rules.bzl",
+        """
+        load("//test:transitions.bzl", "my_transition")
+
+        my_rule = rule(implementation = lambda ctx: [], cfg = my_transition)
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load("//test:rules.bzl", "my_rule")
+
+        my_rule(name = "test")
+        """);
+
+    reporter.removeHandler(failFastHandler);
+    getConfiguredTarget("//test");
+    assertContainsEvent(
+        "'None' value not allowed for List-type option 'allowed_cpu_values'. Please use '[]'"
+            + " instead if trying to set option to empty value.");
   }
 
   @Test

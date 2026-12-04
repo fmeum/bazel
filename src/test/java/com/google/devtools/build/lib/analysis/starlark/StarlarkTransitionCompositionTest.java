@@ -364,12 +364,26 @@ public final class StarlarkTransitionCompositionTest extends BuildViewTestCase {
       throws Exception {
     writeRuleWithStarlarkFlagAndAttributeTransition(
         "default", "set_flag_via_alias.and_then(alias_to_foo)");
+    useConfiguration("--incompatible_read_aliased_transition_inputs");
 
     ConfiguredTarget dep = getDirectPrerequisite(getConfiguredTarget("//test:test"), "//test:dep");
 
     assertThat(optionsOf(dep).getFoo()).isEqualTo("flag_set");
     assertThat(getConfiguration(dep).getOptions().getStarlarkOptions())
         .containsExactly(Label.parseCanonicalUnchecked("//test:flag"), "flag_set");
+  }
+
+  @Test
+  public void attributeTransition_starlarkThenStarlark_readsStarlarkFlagSetViaAlias_flagDisabled()
+      throws Exception {
+    writeRuleWithStarlarkFlagAndAttributeTransition(
+        "default", "set_flag_via_alias.and_then(alias_to_foo)");
+    useConfiguration("--noincompatible_read_aliased_transition_inputs");
+
+    ConfiguredTarget dep = getDirectPrerequisite(getConfiguredTarget("//test:test"), "//test:dep");
+
+    assertThat(optionsOf(dep).getFoo()).isEqualTo("flag_default");
+    assertThat(getConfiguration(dep).getOptions().getStarlarkOptions()).isEmpty();
   }
 
   @Test

@@ -41,6 +41,7 @@ java_test(
         # StarlarkListTest.concat_failsCleanlyOnOverflow() needs at least 4GB of max heap
         "-Xmx4096m",
     ],
+    test_class = "net.starlark.java.eval.EvalTests",
     deps = [
         "//src/main/java/net/starlark/java/annot",
         "//src/main/java/net/starlark/java/eval",
@@ -96,7 +97,6 @@ java_test(
     use_testrunner = False,
     deps = [
         "//src/main/java/net/starlark/java/eval",
-        "//src/main/java/net/starlark/java/eval:cpu_profiler_native_support_impl",
         "//src/main/java/net/starlark/java/syntax",
         "//third_party/pprof:profile_java_proto",
     ],

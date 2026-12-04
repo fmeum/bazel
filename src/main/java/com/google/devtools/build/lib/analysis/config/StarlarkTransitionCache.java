@@ -101,7 +101,8 @@ public final class StarlarkTransitionCache {
 
   /**
    * Adds the default values for a transition's input build settings to its input build options. An
-   * alias gets the value of the setting it refers to instead if that is set.
+   * alias gets the value of the setting it refers to instead if that is set and {@code
+   * --incompatible_read_aliased_transition_inputs} is true.
    */
   private BuildOptions addDefaultStarlarkOptions(
       BuildOptions fromOptions,
@@ -113,6 +114,8 @@ public final class StarlarkTransitionCache {
       return fromOptions;
     }
 
+    boolean readAliasedTransitionInputs =
+        fromOptions.get(CoreOptions.class).getIncompatibleReadAliasedTransitionInputs();
     BuildOptions.Builder optionsWithDefaults = null;
     for (Label maybeAliasSetting : getAllStarlarkBuildSettings(transition, flagsAliases)) {
       // details will only have the defaults of the actual setting so must unalias
@@ -121,11 +124,12 @@ public final class StarlarkTransitionCache {
         if (optionsWithDefaults == null) {
           optionsWithDefaults = fromOptions.toBuilder();
         }
+        Object defaultValue = details.buildSettingToDefault().get(setting);
         optionsWithDefaults.addStarlarkOption(
             maybeAliasSetting,
-            fromOptions
-                .getStarlarkOptions()
-                .getOrDefault(setting, details.buildSettingToDefault().get(setting)));
+            readAliasedTransitionInputs
+                ? fromOptions.getStarlarkOptions().getOrDefault(setting, defaultValue)
+                : defaultValue);
       }
     }
 

@@ -22,6 +22,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.eventbus.Subscribe;
+import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.analysis.ViewCreationFailedException;
@@ -46,23 +47,22 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.MemoryPressureModule;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
-import com.google.devtools.build.lib.skyframe.serialization.FingerprintValueStore;
+import com.google.devtools.build.lib.skyframe.serialization.FrontierNodeVersion;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationException;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.NoCachedData;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.RetrievalContext;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.RetrievalPhase;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.RetrievedValue;
-import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheClient;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServicesSupplier;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.proto.MissReason;
-import com.google.devtools.build.lib.skyframe.serialization.analysis.proto.TopLevelTargetsMatchStatus;
-import com.google.devtools.build.lib.util.Bucket;
+import com.google.devtools.build.lib.skymetal.TrackingAllocatorTestUtils;
 import com.google.devtools.build.lib.util.DecimalBucketer;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.worker.WorkerProcessMetrics;
 import com.google.devtools.build.lib.worker.WorkerProcessMetricsCollector;
 import com.google.devtools.build.lib.worker.WorkerProcessStatus;
 import com.google.devtools.build.lib.worker.WorkerProcessStatus.Status;
+import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.build.skyframe.NotifyingHelper.EventType;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
@@ -70,6 +70,7 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.After;
@@ -814,9 +815,15 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
 
     // The options from above do not get added to the initial command environment,
     // so it has to be recreated here.
-    buildTarget("//foo:foo");
-    BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
-    assertThat(buildMetrics.getMemoryMetrics().getUsedHeapSizePostBuild()).isGreaterThan(0L);
+    try (var alloc = TrackingAllocatorTestUtils.allocate(65_536)) {
+      buildTarget("//foo:foo");
+      BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
+      assertThat(buildMetrics.getMemoryMetrics().getUsedHeapSizePostBuild()).isGreaterThan(0L);
+      assertThat(buildMetrics.getMemoryMetrics().getUsedRustHeapSizePostBuild())
+          .isAtLeast(alloc.size());
+      assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcRustHeapSize())
+          .isAtLeast(buildMetrics.getMemoryMetrics().getUsedRustHeapSizePostBuild());
+    }
     // Note that we cannot test peak heap size here since the tiny builds that we do here don't
     // trigger a full GC.
   }
@@ -826,9 +833,13 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
     buildTarget("//foo:foo");
     BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
     assertThat(buildMetrics.getMemoryMetrics().getUsedHeapSizePostBuild()).isEqualTo(0);
+    assertThat(buildMetrics.getMemoryMetrics().getUsedRustHeapSizePostBuild()).isEqualTo(0);
     assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcHeapSize()).isEqualTo(0);
+    assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcRustHeapSize()).isEqualTo(0);
     assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcTenuredSpaceHeapSize()).isEqualTo(0);
     assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcHeapSizeDuringExecution()).isEqualTo(0);
+    assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcRustHeapSizeDuringExecution())
+        .isEqualTo(0);
     assertThat(buildMetrics.getMemoryMetrics().getPeakPostGcTenuredSpaceHeapSizeDuringExecution())
         .isEqualTo(0);
   }
@@ -1211,60 +1222,6 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
                 .build());
   }
 
-  @Test
-  public void testRemoteAnalysisCacheStats_invalidMatchStatus_defaultsToUnspecified()
-      throws Exception {
-    runtimeWrapper.newCommand();
-    getCommandEnvironment()
-        .getRemoteAnalysisCachingEventListener()
-        .recordServiceStats(
-            FingerprintValueStore.EMPTY_STATS,
-            new RemoteAnalysisCacheClient.Stats() {
-              @Override
-              public long bytesSent() {
-                return 10;
-              }
-
-              @Override
-              public long bytesReceived() {
-                return 2;
-              }
-
-              @Override
-              public long requestsSent() {
-                return 100;
-              }
-
-              @Override
-              public long batches() {
-                return 200;
-              }
-
-              @Override
-              public ImmutableList<Bucket> latencyMicros() {
-                return ImmutableList.of();
-              }
-
-              @Override
-              public ImmutableList<Bucket> batchLatencyMicros() {
-                return ImmutableList.of();
-              }
-
-              @Override
-              public int matchStatus() {
-                return 999; // invalid value
-              }
-            });
-
-    buildTarget("//foo:foo");
-
-    BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
-    assertThat(buildMetrics.hasRemoteAnalysisCacheStatistics()).isTrue();
-    RemoteAnalysisCacheStatistics stats = buildMetrics.getRemoteAnalysisCacheStatistics();
-    assertThat(stats.getMetadataLookupResult())
-        .isEqualTo(TopLevelTargetsMatchStatus.MATCH_STATUS_UNSPECIFIED);
-  }
-
   private static final String DUMMY_MNEMONIC = "DUMMY_MNEMONIC";
 
   private WorkerProcessMetrics createWorkerProcessMetrics(
@@ -1430,5 +1387,46 @@ public class MetricsCollectorTest extends BuildIntegrationTestCase {
     assertThat(stats.getPeers(0).getServiceName()).isEqualTo("skycache.AnalysisCacheService");
     assertThat(stats.getPeers(0).getId()).isEqualTo("test-user@wj/10.0.0.1:8080");
     assertThat(stats.getPeers(0).getRequestCount()).isEqualTo(1);
+  }
+
+  @Test
+  public void remoteAnalysisCacheStats_nodeVersion_unsetWhenInactive() throws Exception {
+    buildTarget("//foo:foo");
+
+    BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
+    assertThat(buildMetrics.hasRemoteAnalysisCacheStatistics()).isTrue();
+    assertThat(buildMetrics.getRemoteAnalysisCacheStatistics().hasNodeVersion()).isFalse();
+  }
+
+  @Test
+  public void remoteAnalysisCacheStats_nodeVersion_populatedWhenActive() throws Exception {
+    runtimeWrapper.newCommand();
+    var version =
+        new FrontierNodeVersion(
+            "checksum",
+            HashCode.fromString("0123456789abcdef0123456789abcdef"),
+            new byte[] {1, 2, 3},
+            IntVersion.of(9000),
+            "distinguisher",
+            /* useFakeStampData= */ true,
+            Optional.empty());
+    getCommandEnvironment().getRemoteAnalysisCachingEventListener().recordSkyValueVersion(version);
+
+    buildTarget("//foo:foo");
+
+    BuildMetrics buildMetrics = buildMetricsEventListener.event.getBuildMetrics();
+    assertThat(buildMetrics.hasRemoteAnalysisCacheStatistics()).isTrue();
+    RemoteAnalysisCacheStatistics stats = buildMetrics.getRemoteAnalysisCacheStatistics();
+    assertThat(stats.hasNodeVersion()).isTrue();
+    assertThat(stats.getNodeVersion())
+        .isEqualTo(
+            RemoteAnalysisCacheStatistics.NodeVersion.newBuilder()
+                .setEvaluatingVersion(9000L)
+                // SHA-256 of length-prefixed ("checksum", {1, 2, 3}).
+                .setConfigurationHash(
+                    "14b9089202021c2a94e356d091b7801ce728065113063c0c805b0289dc1293cc")
+                .setBazelVersion("development version-0123456789abcdef0123456789abcdef")
+                .setUseFakeStampData(true)
+                .build());
   }
 }
